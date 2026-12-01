@@ -798,14 +798,41 @@ defmodule Spark.Dsl do
                 persisted
 
               _ ->
-                persisted = persisted_attribute!(module)
-                :persistent_term.put(key, {token, persisted})
-                persisted
+                load_persisted_attribute!(key, token, module)
             end
           end,
           [node()]
         )
     end
+  end
+
+  # Decodes in a short-lived process and returns the shared `:persistent_term`
+  # copy. Returning the freshly decoded term instead would leave the whole value
+  # on the caller's heap, and every later garbage collection of that process
+  # would scan it.
+  defp load_persisted_attribute!(key, token, module) do
+    {pid, ref} =
+      spawn_monitor(fn ->
+        try do
+          :persistent_term.put(key, {token, persisted_attribute!(module)})
+        rescue
+          exception -> exit({:shutdown, {:raise, exception, __STACKTRACE__}})
+        end
+      end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, :normal} ->
+        :ok
+
+      {:DOWN, ^ref, :process, ^pid, {:shutdown, {:raise, exception, stacktrace}}} ->
+        reraise exception, stacktrace
+
+      {:DOWN, ^ref, :process, ^pid, reason} ->
+        exit(reason)
+    end
+
+    {^token, persisted} = :persistent_term.get(key)
+    persisted
   end
 
   defp persisted_attribute!(module) do
