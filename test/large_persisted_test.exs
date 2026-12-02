@@ -124,6 +124,25 @@ defmodule Spark.LargePersistedTest do
     assert Enum.all?(results, &(&1 == payload))
   end
 
+  test "the first read returns the shared copy, not a private decoded one" do
+    Application.put_env(:spark, :persisted_attribute_threshold, 1_000)
+    module = Module.concat(__MODULE__, Shared)
+    define(module, payload(200))
+    # Defining the module may already have cached the state; force a fresh decode.
+    :persistent_term.erase({Spark.Dsl, :persisted, module})
+
+    # Compared inside the reading process: sending the value back would copy it.
+    same? =
+      Task.async(fn ->
+        first = module.persisted()
+        {_token, shared} = :persistent_term.get({Spark.Dsl, :persisted, module})
+        :erts_debug.same(first, shared)
+      end)
+      |> Task.await()
+
+    assert same?
+  end
+
   test "an invalid threshold raises" do
     Application.put_env(:spark, :persisted_attribute_threshold, "1MB")
 
