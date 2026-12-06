@@ -146,8 +146,22 @@ defmodule Spark.Dsl.Extension do
 
   @parallel_compile Application.compile_env(:spark, :parallel_compile, false)
 
+  # Until a module is compiled, calling its generated functions can only fail, which costs an
+  # error-handler round trip to the parallel compiler (and, from another process, waiting for
+  # the module to finish). Once `@persisted` is set, the DSL state is final, so read it from
+  # the attributes instead. Before that, section state lives in the compiling process's
+  # dictionary, so we fall through to the existing path.
+  defp dsl_state_finalized?(module) do
+    not :erlang.module_loaded(module) and Module.open?(module) and
+      Module.get_attribute(module, :persisted) != nil
+  end
+
   defp persisted!(resource, key, default) do
-    resource.persisted(key, default)
+    if dsl_state_finalized?(resource) do
+      Map.get(Module.get_attribute(resource, :persisted) || %{}, key)
+    else
+      resource.persisted(key, default)
+    end
   rescue
     _ in [UndefinedFunctionError, ArgumentError] ->
       try do
@@ -168,7 +182,11 @@ defmodule Spark.Dsl.Extension do
   end
 
   defp fetch_persisted!(resource, key) do
-    resource.fetch_persisted(key)
+    if dsl_state_finalized?(resource) do
+      Map.fetch(Module.get_attribute(resource, :persisted) || %{}, key)
+    else
+      resource.fetch_persisted(key)
+    end
   rescue
     _ in [UndefinedFunctionError, ArgumentError] ->
       try do
@@ -1767,6 +1785,7 @@ defmodule Spark.Dsl.Extension do
     module_concat([value1, value2])
   end
 
+  # sobelow_skip ["DOS.ModuleConcat"]
   def module_concat(values) do
     values
     |> List.wrap()
@@ -1884,18 +1903,15 @@ defmodule Spark.Dsl.Extension do
          process_extractor,
          transformer_fn
        ) do
-    direct_fn.()
+    if dsl_state_finalized?(resource) do
+      open_module_config_entry(resource, path, process_key, process_extractor, transformer_fn)
+    else
+      direct_fn.()
+    end
   rescue
     _ in [UndefinedFunctionError, ArgumentError] ->
       try do
-        case Process.get({resource, :spark, path}) do
-          %{^process_key => value} ->
-            process_extractor.(value)
-
-          _ ->
-            dsl = Module.get_attribute(resource, :spark_dsl_config) || %{}
-            transformer_fn.(dsl)
-        end
+        open_module_config_entry(resource, path, process_key, process_extractor, transformer_fn)
       rescue
         ArgumentError ->
           try do
@@ -1909,6 +1925,17 @@ defmodule Spark.Dsl.Extension do
                       __STACKTRACE__
           end
       end
+  end
+
+  defp open_module_config_entry(resource, path, process_key, process_extractor, transformer_fn) do
+    case Process.get({resource, :spark, path}) do
+      %{^process_key => value} ->
+        process_extractor.(value)
+
+      _ ->
+        dsl = Module.get_attribute(resource, :spark_dsl_config) || %{}
+        transformer_fn.(dsl)
+    end
   end
 
   @spec macro_env_anno(env :: Macro.Env.t(), do_block :: Macro.t()) :: :erl_anno.anno()
