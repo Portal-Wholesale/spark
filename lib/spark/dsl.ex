@@ -86,13 +86,18 @@ defmodule Spark.Dsl do
 
   When the persisted state is larger than a threshold, measured with
   `:erlang.external_size/1`, Spark stores it in the module's attributes chunk
-  instead, as a compressed external term (`:erlang.term_to_binary/2` with
-  `compressed: 6`). Persisted state is typically highly repetitive, so this
-  keeps the `.beam` file and the loaded module's memory small. It is decoded
-  on first access and cached in `:persistent_term`, so
+  instead, as a compressed table of its unique subterms: equal lists, tuples,
+  maps, binaries and floats are stored once, and maps with the same keys store
+  those keys once. Persisted state is typically highly repetitive, so this
+  keeps the `.beam` file and the loaded module's memory small. It is rebuilt on
+  first access, with equal subterms shared, and cached in `:persistent_term`, so
   `persisted/0`, `persisted/2`, `fetch_persisted/1` and
-  `Spark.Dsl.Extension.get_persisted/3` return the same values as before. The
-  first access pays the decode; later accesses do not copy the value.
+  `Spark.Dsl.Extension.get_persisted/3` return the same values as before, and
+  the cached value takes the term's shared size rather than its flattened size.
+  The first access pays the rebuild; later accesses do not copy the value.
+
+  The table's format is versioned. A module compiled by a version of Spark
+  that stored it differently raises on first access and must be recompiled.
 
   The threshold defaults to 1,000,000 bytes. It only changes how the state is
   stored, never what is returned, and is read when a DSL module compiles:
@@ -689,7 +694,7 @@ defmodule Spark.Dsl do
           # "Large persisted state" in the `Spark.Dsl` docs.
           Module.register_attribute(__MODULE__, :spark_persisted, persist: true)
           @spark_persisted Spark.Dsl.__encode_persisted__(@persisted)
-          @spark_persisted_token Spark.Dsl.__persisted_token__(@persisted)
+          @spark_persisted_token Spark.Dsl.__persisted_token__(@spark_persisted)
 
           @doc false
           def persisted do
@@ -764,18 +769,164 @@ defmodule Spark.Dsl do
   @doc false
   # Identifies one version of a module's persisted state, so a value cached for
   # an earlier version of a recompiled module is never served.
-  def __persisted_token__(persisted) do
-    persisted
-    |> :erlang.term_to_binary()
-    |> :erlang.md5()
+  def __persisted_token__(encoded) when is_binary(encoded) do
+    :erlang.md5(encoded)
   end
 
+  # The attributes chunk holds a node table rather than the term itself: the
+  # external term format has no sharing, so a term in which equal subterms are
+  # shared (as persisted state typically is) would be stored, and decoded, at
+  # its flattened size. Bump the version whenever the table's layout changes.
+  @persisted_format_version 1
+  @persisted_format_header <<"SPARK_PERSISTED", @persisted_format_version>>
+
   @doc false
-  # Large persisted state is highly repetitive (for example, lookup maps that
-  # repeat the structs of a manifest), so it is stored compressed.
+  # Encodes persisted state as a table of its unique subterms. Every list,
+  # tuple, map, bitstring and float is a node, stored once and referred to by
+  # its index, so equal subterms are encoded once and rebuilt shared.
+  #
+  # Children are encoded as:
+  #
+  #   * a non-negative integer - the index of an earlier node
+  #   * `{integer}` - that integer (tuples are always nodes, so this is
+  #     unambiguous)
+  #   * anything else (atoms, `[]`, pids, ports, references and funs) - itself
+  #
+  # Nodes are listed in build order, so a node's children precede it.
   def __encode_persisted__(persisted) do
-    :erlang.term_to_binary(persisted, compressed: 6)
+    {root, {_ids, _count, nodes}} = encode_persisted(persisted, {%{}, 0, []})
+
+    @persisted_format_header <>
+      :erlang.term_to_binary({root, :lists.reverse(nodes)}, compressed: 6)
   end
+
+  defp encode_persisted([_ | _] = list, state) do
+    case encode_list(list, [], state) do
+      {children, [], state} -> intern({:list, children}, state)
+      {children, tail, state} -> intern({:improper_list, children, tail}, state)
+    end
+  end
+
+  defp encode_persisted(tuple, state) when is_tuple(tuple) do
+    {children, [], state} = encode_list(Tuple.to_list(tuple), [], state)
+    intern({:tuple, children}, state)
+  end
+
+  # A map refers to a separate node for its keys, so maps with the same keys
+  # (such as structs of one type) store them once and, when rebuilt, share one
+  # keys tuple. Pairs are sorted by encoded key: equal maps with more than 32
+  # keys may iterate in different orders.
+  defp encode_persisted(map, state) when is_map(map) do
+    {pairs, state} =
+      :maps.fold(
+        fn key, value, {pairs, state} ->
+          {key, state} = encode_persisted(key, state)
+          {value, state} = encode_persisted(value, state)
+          {[{key, value} | pairs], state}
+        end,
+        {[], state},
+        map
+      )
+
+    {keys, values} = pairs |> :lists.sort() |> :lists.unzip()
+    {keys, state} = intern({:map_keys, keys}, state)
+    intern({:map, keys, values}, state)
+  end
+
+  defp encode_persisted(bitstring, state) when is_bitstring(bitstring) do
+    intern({:bitstring, bitstring}, state)
+  end
+
+  # Interned by bit pattern: `0.0` and `-0.0` match as map keys before OTP 27.
+  defp encode_persisted(float, state) when is_float(float) do
+    intern({:float, float}, {:float, <<float::float>>}, state)
+  end
+
+  defp encode_persisted(integer, state) when is_integer(integer), do: {{integer}, state}
+  defp encode_persisted(leaf, state), do: {leaf, state}
+
+  defp encode_list([head | tail], children, state) do
+    {child, state} = encode_persisted(head, state)
+    encode_list(tail, [child | children], state)
+  end
+
+  defp encode_list([], children, state), do: {:lists.reverse(children), [], state}
+
+  defp encode_list(tail, children, state) do
+    {tail, state} = encode_persisted(tail, state)
+    {:lists.reverse(children), tail, state}
+  end
+
+  defp intern(node, state), do: intern(node, node, state)
+
+  defp intern(node, key, {ids, count, nodes} = state) do
+    case ids do
+      %{^key => id} -> {id, state}
+      %{} -> {count, {Map.put(ids, key, count), count + 1, [node | nodes]}}
+    end
+  end
+
+  # Rebuilds each node once, so equal subterms are shared in the result.
+  defp decode_persisted!(_module, <<@persisted_format_header, payload::binary>>) do
+    {root, nodes} = :erlang.binary_to_term(payload)
+
+    {built, _count} =
+      Enum.reduce(nodes, {%{}, 0}, fn node, {built, id} ->
+        {Map.put(built, id, decode_node(node, built)), id + 1}
+      end)
+
+    decode_child(root, built)
+  end
+
+  defp decode_persisted!(module, _encoded) do
+    raise "the persisted DSL state of `#{inspect(module)}` was stored by a " <>
+            "different version of Spark and cannot be read. Recompile " <>
+            "`#{inspect(module)}` (for example with `mix compile --force`)."
+  end
+
+  defp decode_node({:list, children}, built) do
+    Enum.map(children, &decode_child(&1, built))
+  end
+
+  defp decode_node({:improper_list, children, tail}, built) do
+    List.foldr(children, decode_child(tail, built), &[decode_child(&1, built) | &2])
+  end
+
+  defp decode_node({:tuple, children}, built) do
+    children |> Enum.map(&decode_child(&1, built)) |> List.to_tuple()
+  end
+
+  # A map with these keys, all set to `nil`, and the keys in encoded order.
+  defp decode_node({:map_keys, keys}, built) do
+    keys = Enum.map(keys, &decode_child(&1, built))
+    {:maps.from_list(Enum.map(keys, &{&1, nil})), keys}
+  end
+
+  # Updating every key of a map of up to 32 keys reuses its keys tuple, so maps
+  # with the same keys share it. Larger maps have no keys tuple to share.
+  defp decode_node({:map, keys, values}, built) do
+    {template, keys} = :erlang.map_get(keys, built)
+    values = Enum.map(values, &decode_child(&1, built))
+
+    if map_size(template) > 32 do
+      :maps.from_list(:lists.zip(keys, values))
+    else
+      update_map(keys, values, template)
+    end
+  end
+
+  defp decode_node({:bitstring, bitstring}, _built), do: bitstring
+  defp decode_node({:float, float}, _built), do: float
+
+  defp update_map([key | keys], [value | values], map) do
+    update_map(keys, values, :maps.update(key, value, map))
+  end
+
+  defp update_map([], [], map), do: map
+
+  defp decode_child(id, built) when is_integer(id), do: :erlang.map_get(id, built)
+  defp decode_child({integer}, _built), do: integer
+  defp decode_child(leaf, _built), do: leaf
 
   @doc false
   # Reads persisted state stored in the module's attributes chunk. The chunk is
@@ -838,7 +989,7 @@ defmodule Spark.Dsl do
   defp persisted_attribute!(module) do
     case List.keyfind(module.module_info(:attributes), :spark_persisted, 0) do
       {:spark_persisted, [encoded]} when is_binary(encoded) ->
-        :erlang.binary_to_term(encoded)
+        decode_persisted!(module, encoded)
 
       nil ->
         raise "the persisted DSL state of `#{inspect(module)}` is stored in its " <>
