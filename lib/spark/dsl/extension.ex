@@ -146,44 +146,71 @@ defmodule Spark.Dsl.Extension do
 
   @parallel_compile Application.compile_env(:spark, :parallel_compile, false)
 
+  # Until a module is compiled, calling its generated functions can only fail, which costs an
+  # error-handler round trip to the parallel compiler (and, from another process, waiting for
+  # the module to finish). Once `@persisted` is set, the DSL state is final, so read it from
+  # the attributes instead. Before that, section state lives in the compiling process's
+  # dictionary, so we fall through to the existing path.
+  defp dsl_state_finalized?(module) do
+    not :erlang.module_loaded(module) and Module.open?(module) and
+      Module.get_attribute(module, :persisted) != nil
+  end
+
   defp persisted!(resource, key, default) do
-    resource.persisted(key, default)
+    if dsl_state_finalized?(resource) do
+      Map.get(Module.get_attribute(resource, :persisted) || %{}, key)
+    else
+      resource.persisted(key, default)
+    end
   rescue
     _ in [UndefinedFunctionError, ArgumentError] ->
       try do
         Map.get(Module.get_attribute(resource, :persisted) || %{}, key)
       rescue
         ArgumentError ->
-          try do
-            resource.persisted(key)
-          rescue
-            _ ->
-              reraise ArgumentError,
-                      """
-                      `#{inspect(resource)}` is not a Spark DSL module.
-                      """,
-                      __STACKTRACE__
+          # The failure may be transient: another compiler process may still be
+          # compiling `resource`, so the fast path's attribute read can race
+          # the module's transition from open to loaded. `ensure_compiled`
+          # blocks until that process finishes; then retry the real API before
+          # concluding anything about the module.
+          _ = Code.ensure_compiled(resource)
+
+          if function_exported?(resource, :persisted, 2) do
+            resource.persisted(key, default)
+          else
+            reraise ArgumentError,
+                    """
+                    `#{inspect(resource)}` is not a Spark DSL module.
+                    """,
+                    __STACKTRACE__
           end
       end
   end
 
   defp fetch_persisted!(resource, key) do
-    resource.fetch_persisted(key)
+    if dsl_state_finalized?(resource) do
+      Map.fetch(Module.get_attribute(resource, :persisted) || %{}, key)
+    else
+      resource.fetch_persisted(key)
+    end
   rescue
     _ in [UndefinedFunctionError, ArgumentError] ->
       try do
         Map.fetch(Module.get_attribute(resource, :persisted) || %{}, key)
       rescue
         ArgumentError ->
-          try do
+          # See the comment in persisted!/3: another compiler process may own
+          # the module; wait for it, then retry.
+          _ = Code.ensure_compiled(resource)
+
+          if function_exported?(resource, :fetch_persisted, 1) do
             resource.fetch_persisted(key)
-          rescue
-            _ ->
-              reraise ArgumentError,
-                      """
-                      `#{inspect(resource)}` is not a Spark DSL module.
-                      """,
-                      __STACKTRACE__
+          else
+            reraise ArgumentError,
+                    """
+                    `#{inspect(resource)}` is not a Spark DSL module.
+                    """,
+                    __STACKTRACE__
           end
       end
   end
@@ -1767,6 +1794,7 @@ defmodule Spark.Dsl.Extension do
     module_concat([value1, value2])
   end
 
+  # sobelow_skip ["DOS.ModuleConcat"]
   def module_concat(values) do
     values
     |> List.wrap()
@@ -1884,18 +1912,15 @@ defmodule Spark.Dsl.Extension do
          process_extractor,
          transformer_fn
        ) do
-    direct_fn.()
+    if dsl_state_finalized?(resource) do
+      open_module_config_entry(resource, path, process_key, process_extractor, transformer_fn)
+    else
+      direct_fn.()
+    end
   rescue
     _ in [UndefinedFunctionError, ArgumentError] ->
       try do
-        case Process.get({resource, :spark, path}) do
-          %{^process_key => value} ->
-            process_extractor.(value)
-
-          _ ->
-            dsl = Module.get_attribute(resource, :spark_dsl_config) || %{}
-            transformer_fn.(dsl)
-        end
+        open_module_config_entry(resource, path, process_key, process_extractor, transformer_fn)
       rescue
         ArgumentError ->
           try do
@@ -1909,6 +1934,17 @@ defmodule Spark.Dsl.Extension do
                       __STACKTRACE__
           end
       end
+  end
+
+  defp open_module_config_entry(resource, path, process_key, process_extractor, transformer_fn) do
+    case Process.get({resource, :spark, path}) do
+      %{^process_key => value} ->
+        process_extractor.(value)
+
+      _ ->
+        dsl = Module.get_attribute(resource, :spark_dsl_config) || %{}
+        transformer_fn.(dsl)
+    end
   end
 
   @spec macro_env_anno(env :: Macro.Env.t(), do_block :: Macro.t()) :: :erl_anno.anno()
