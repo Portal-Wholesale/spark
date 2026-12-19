@@ -817,13 +817,18 @@ defmodule Spark.Dsl do
   end
 
   defp encode_external(<<131, rest::binary>> = external) do
-    {root, <<>>, state} = encode_external(rest, new_table())
-    encode_table(root, state)
-  catch
-    # An encoding the walker does not know: walk the decoded term instead.
-    :unsupported ->
-      {root, state} = encode_persisted(:erlang.binary_to_term(external), new_table())
+    {ids, _count, _nodes} = state = new_table()
+
+    try do
+      {root, <<>>, state} = encode_external(rest, state)
       encode_table(root, state)
+    catch
+      # An encoding the walker does not know: walk the decoded term instead.
+      :unsupported ->
+        :ets.delete(ids)
+        {root, state} = encode_persisted(:erlang.binary_to_term(external), new_table())
+        encode_table(root, state)
+    end
   end
 
   # The node ids by key (in ETS, so that the worker's heap stays small), the

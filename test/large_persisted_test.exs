@@ -186,7 +186,9 @@ defmodule Spark.LargePersistedTest do
         :atom,
         :"with spaces",
         :ünïcödé,
-        String.to_atom(String.duplicate("a", 255))
+        String.to_atom(String.duplicate("a", 255)),
+        # Over 255 bytes, so not a small atom.
+        String.to_atom(String.duplicate("ü", 255))
       ],
       integers: [0, 1, 2, 255, 256, -1, {1}, -(2 ** 31), 2 ** 31, 2 ** 70, -(2 ** 70), 2 ** 3000],
       floats: [0.0, -0.0, 1.5, -2.5e-300, 1.0e300, 1.0, 1],
