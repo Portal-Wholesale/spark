@@ -273,6 +273,20 @@ defmodule Spark.LargePersistedTest do
     end
   end
 
+  test "a chunk referring to a node it does not define raises naming the node" do
+    module = Module.concat(__MODULE__, DanglingNode)
+    <<header::binary-size(16), _::binary>> = Spark.Dsl.__encode_persisted__([1])
+    encoded = header <> :erlang.term_to_binary({0, [{:list, [{1}, 7]}]})
+    store(module, encoded)
+
+    error =
+      assert_raise RuntimeError, fn ->
+        Spark.Dsl.__persisted_from_attribute__(module, Spark.Dsl.__persisted_token__(encoded))
+      end
+
+    assert error.message =~ ~r/refers to node 7 before defining it.*Recompile/s
+  end
+
   test "concurrent reads return the same value" do
     Application.put_env(:spark, :persisted_attribute_threshold, 1_000)
     module = Module.concat(__MODULE__, Concurrent)

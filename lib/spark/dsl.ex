@@ -1055,7 +1055,7 @@ defmodule Spark.Dsl do
   end
 
   # Rebuilds each node once, so equal subterms are shared in the result.
-  defp decode_persisted!(_module, <<@persisted_format_header, payload::binary>>) do
+  defp decode_persisted!(module, <<@persisted_format_header, payload::binary>>) do
     {root, nodes} = :erlang.binary_to_term(payload)
 
     {built, _count} =
@@ -1064,6 +1064,13 @@ defmodule Spark.Dsl do
       end)
 
     decode_child(root, built)
+  catch
+    # Named here rather than by a `KeyError`, whose message would inspect
+    # every node built so far.
+    {:missing_node, id} ->
+      raise "the persisted DSL state of `#{inspect(module)}` refers to node " <>
+              "#{id} before defining it, so its attributes chunk is corrupt. " <>
+              "Recompile `#{inspect(module)}` (for example with `mix compile --force`)."
   end
 
   defp decode_persisted!(module, _encoded) do
@@ -1093,7 +1100,7 @@ defmodule Spark.Dsl do
   # Updating every key of a map of up to 32 keys reuses its keys tuple, so maps
   # with the same keys share it. Larger maps have no keys tuple to share.
   defp decode_node({:map, keys, values}, built) do
-    {template, keys} = :erlang.map_get(keys, built)
+    {template, keys} = built_node(keys, built)
     values = Enum.map(values, &decode_child(&1, built))
 
     if map_size(template) > 32 do
@@ -1112,9 +1119,16 @@ defmodule Spark.Dsl do
 
   defp update_map([], [], map), do: map
 
-  defp decode_child(id, built) when is_integer(id), do: :erlang.map_get(id, built)
+  defp decode_child(id, built) when is_integer(id), do: built_node(id, built)
   defp decode_child({integer}, _built), do: integer
   defp decode_child(leaf, _built), do: leaf
+
+  defp built_node(id, built) do
+    case built do
+      %{^id => node} -> node
+      %{} -> throw({:missing_node, id})
+    end
+  end
 
   @doc false
   # Reads persisted state stored in the module's attributes chunk. The chunk is
