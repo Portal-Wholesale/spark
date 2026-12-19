@@ -146,6 +146,32 @@ defmodule Spark.LargePersistedTest do
   end
 
   test "every kind of term round-trips exactly" do
+    term = all_terms()
+    decoded = round_trip(Module.concat(__MODULE__, AllTerms), term)
+
+    assert decoded === term
+    assert Enum.at(decoded.other, 3).(1) == 4
+    assert [<<0::1, 0::63>>, <<1::1, 0::63>> | _] = Enum.map(decoded.floats, &<<&1::float>>)
+  end
+
+  # The table is built from the term's external format; walking the decoded term
+  # instead is only a fallback for encodings that walk does not know.
+  test "every kind of term is encoded from its external format" do
+    :erlang.trace_pattern({Spark.Dsl, :encode_persisted, 2}, true, [:local])
+    :erlang.trace(:new_processes, true, [:call])
+
+    try do
+      Spark.Dsl.__encode_persisted__(all_terms())
+    after
+      :erlang.trace(:new_processes, false, [:call])
+      :erlang.trace_pattern({Spark.Dsl, :encode_persisted, 2}, false, [:local])
+    end
+
+    refute_received {:trace, _, :call, _}
+  end
+
+  # Covers every encoding `:erlang.term_to_binary/1` uses for these terms.
+  defp all_terms do
     pid = self()
     ref = make_ref()
     port = hd(Port.list())
@@ -153,23 +179,41 @@ defmodule Spark.LargePersistedTest do
     closure = fn x -> x + offset end
     large_map = Map.new(1..40, &{&1, "value #{&1}"})
 
-    term = %{
-      atoms: [nil, true, :atom, :"with spaces"],
-      integers: [0, 1, 2, -1, {1}, 2 ** 70, -(2 ** 70)],
+    %{
+      atoms: [
+        nil,
+        true,
+        :atom,
+        :"with spaces",
+        :ünïcödé,
+        String.to_atom(String.duplicate("a", 255))
+      ],
+      integers: [0, 1, 2, 255, 256, -1, {1}, -(2 ** 31), 2 ** 31, 2 ** 70, -(2 ** 70), 2 ** 3000],
       floats: [0.0, -0.0, 1.5, -2.5e-300, 1.0e300, 1.0, 1],
-      binaries: ["", "short", String.duplicate("long", 100), <<1::3>>, <<255, 7::5>>],
-      lists: [[], [[]], [1 | 2], [:a, :b | "tail"], [1, 2 | {3}], ~c"charlist"],
-      tuples: [{}, {1}, {{1}}, {:a, [1, 2], %{b: 3}}],
+      binaries: [
+        "",
+        "short",
+        String.duplicate("long", 100),
+        <<1::1>>,
+        <<1::3>>,
+        <<255, 7::5>>
+      ],
+      lists: [
+        [],
+        [[]],
+        [1 | 2],
+        [:a, :b | "tail"],
+        [1, 2 | {3}],
+        ~c"charlist",
+        Enum.to_list(0..255),
+        List.duplicate(7, 70_000),
+        Enum.to_list(254..258)
+      ],
+      tuples: [{}, {1}, {{1}}, {:a, [1, 2], %{b: 3}}, List.to_tuple(Enum.to_list(1..300))],
       maps: [%{}, %{1 => :int, 1.0 => :float, {1} => :tuple, [] => :list}, large_map],
       struct: %URI{host: "example.com", port: 443},
       other: [pid, ref, port, closure, &String.upcase/1, fn -> :ok end]
     }
-
-    decoded = round_trip(Module.concat(__MODULE__, AllTerms), term)
-
-    assert decoded === term
-    assert Enum.at(decoded.other, 3).(1) == 4
-    assert [<<0::1, 0::63>>, <<1::1, 0::63>> | _] = Enum.map(decoded.floats, &<<&1::float>>)
   end
 
   test "equal subterms are rebuilt shared" do
