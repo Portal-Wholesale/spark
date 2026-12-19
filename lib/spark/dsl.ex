@@ -793,9 +793,44 @@ defmodule Spark.Dsl do
   #   * anything else (atoms, `[]`, pids, ports, references and funs) - itself
   #
   # Nodes are listed in build order, so a node's children precede it.
+  #
+  # At compile time the state is read from a module attribute, which copies it
+  # onto the caller's heap with no sharing (hundreds of MB for a large
+  # manifest). Walking it in place allocates, and the first garbage collection
+  # then copies the whole term to a new heap. So the caller only converts it to
+  # the external term format, which is stored off-heap, and a separate process
+  # builds the table from that binary while the caller's heap stays untouched.
+  # Its larger initial heap saves it most garbage collections.
   def __encode_persisted__(persisted) do
-    {root, {_ids, _count, nodes}} = encode_persisted(persisted, {%{}, 0, []})
+    external = :erlang.term_to_binary(persisted)
 
+    {pid, ref} =
+      :erlang.spawn_opt(
+        fn -> exit({:shutdown, {:encoded, encode_external(external)}}) end,
+        [:monitor, min_heap_size: 1_000_000]
+      )
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, {:shutdown, {:encoded, encoded}}} -> encoded
+      {:DOWN, ^ref, :process, ^pid, reason} -> exit(reason)
+    end
+  end
+
+  defp encode_external(<<131, rest::binary>> = external) do
+    {root, <<>>, state} = encode_external(rest, new_table())
+    encode_table(root, state)
+  catch
+    # An encoding the walker does not know: walk the decoded term instead.
+    :unsupported ->
+      {root, state} = encode_persisted(:erlang.binary_to_term(external), new_table())
+      encode_table(root, state)
+  end
+
+  # The node ids by key (in ETS, so that the worker's heap stays small), the
+  # node count and the nodes in reverse order.
+  defp new_table, do: {:ets.new(__MODULE__, [:set, :private]), 0, []}
+
+  defp encode_table(root, {_ids, _count, nodes}) do
     @persisted_format_header <>
       :erlang.term_to_binary({root, :lists.reverse(nodes)}, compressed: 6)
   end
@@ -828,9 +863,7 @@ defmodule Spark.Dsl do
         map
       )
 
-    {keys, values} = pairs |> :lists.sort() |> :lists.unzip()
-    {keys, state} = intern({:map_keys, keys}, state)
-    intern({:map, keys, values}, state)
+    intern_map(pairs, state)
   end
 
   defp encode_persisted(bitstring, state) when is_bitstring(bitstring) do
@@ -857,12 +890,167 @@ defmodule Spark.Dsl do
     {:lists.reverse(children), tail, state}
   end
 
+  # The same table built from the external term format of the term. Returns the
+  # child, the rest of the binary and the state, and throws `:unsupported` for
+  # an encoding it does not know.
+  defp encode_external(<<97, integer, rest::binary>>, state), do: {{integer}, rest, state}
+
+  defp encode_external(<<98, integer::signed-32, rest::binary>>, state),
+    do: {{integer}, rest, state}
+
+  defp encode_external(<<110, size, sign, digits::binary-size(size), rest::binary>>, state),
+    do: {{external_big(sign, digits)}, rest, state}
+
+  defp encode_external(<<111, size::32, sign, digits::binary-size(size), rest::binary>>, state),
+    do: {{external_big(sign, digits)}, rest, state}
+
+  defp encode_external(<<70, bits::binary-size(8), rest::binary>>, state) do
+    <<float::float>> = bits
+    {id, state} = intern({:float, float}, {:float, bits}, state)
+    {id, rest, state}
+  end
+
+  defp encode_external(<<118, size::16, name::binary-size(size), rest::binary>>, state),
+    do: {external_atom(name), rest, state}
+
+  defp encode_external(<<119, size, name::binary-size(size), rest::binary>>, state),
+    do: {external_atom(name), rest, state}
+
+  defp encode_external(<<100, size::16, name::binary-size(size), rest::binary>>, state),
+    do: {:erlang.binary_to_atom(name, :latin1), rest, state}
+
+  defp encode_external(<<115, size, name::binary-size(size), rest::binary>>, state),
+    do: {:erlang.binary_to_atom(name, :latin1), rest, state}
+
+  defp encode_external(<<109, size::32, binary::binary-size(size), rest::binary>>, state) do
+    {id, state} = intern({:bitstring, binary}, state)
+    {id, rest, state}
+  end
+
+  # The last byte holds `bits` bits, in its high end.
+  defp encode_external(<<77, size::32, bits, bytes::binary-size(size), rest::binary>>, state) do
+    {whole, <<last>>} = :erlang.split_binary(bytes, size - 1)
+    bitstring = <<whole::binary, Bitwise.bsr(last, 8 - bits)::size(bits)>>
+    {id, state} = intern({:bitstring, bitstring}, state)
+    {id, rest, state}
+  end
+
+  defp encode_external(<<106, rest::binary>>, state), do: {[], rest, state}
+
+  # A list of bytes.
+  defp encode_external(<<107, size::16, bytes::binary-size(size), rest::binary>>, state) do
+    {id, state} = intern({:list, for(<<byte <- bytes>>, do: {byte})}, state)
+    {id, rest, state}
+  end
+
+  defp encode_external(<<108, length::32, rest::binary>>, state) do
+    {children, rest, state} = encode_external_children(length, rest, [], state)
+    {tail, rest, state} = encode_external(rest, state)
+
+    {id, state} =
+      case tail do
+        [] -> intern({:list, children}, state)
+        tail -> intern({:improper_list, children, tail}, state)
+      end
+
+    {id, rest, state}
+  end
+
+  defp encode_external(<<104, arity, rest::binary>>, state),
+    do: encode_external_tuple(arity, rest, state)
+
+  defp encode_external(<<105, arity::32, rest::binary>>, state),
+    do: encode_external_tuple(arity, rest, state)
+
+  defp encode_external(<<116, size::32, rest::binary>>, state) do
+    {pairs, rest, state} = encode_external_pairs(size, rest, [], state)
+    {id, state} = intern_map(pairs, state)
+    {id, rest, state}
+  end
+
+  # Pids, ports, references and funs are kept as they are.
+  defp encode_external(<<tag, _::binary>> = external, state)
+       when tag in [88, 89, 90, 112, 113, 120] do
+    {leaf, rest} = :erlang.split_binary(external, external_leaf_size(external))
+    {:erlang.binary_to_term(<<131, leaf::binary>>), rest, state}
+  end
+
+  defp encode_external(_external, _state), do: throw(:unsupported)
+
+  defp encode_external_children(0, rest, children, state),
+    do: {:lists.reverse(children), rest, state}
+
+  defp encode_external_children(count, external, children, state) do
+    {child, rest, state} = encode_external(external, state)
+    encode_external_children(count - 1, rest, [child | children], state)
+  end
+
+  defp encode_external_tuple(arity, external, state) do
+    {children, rest, state} = encode_external_children(arity, external, [], state)
+    {id, state} = intern({:tuple, children}, state)
+    {id, rest, state}
+  end
+
+  defp encode_external_pairs(0, rest, pairs, state), do: {pairs, rest, state}
+
+  defp encode_external_pairs(count, external, pairs, state) do
+    {key, rest, state} = encode_external(external, state)
+    {value, rest, state} = encode_external(rest, state)
+    encode_external_pairs(count - 1, rest, [{key, value} | pairs], state)
+  end
+
+  # Atoms are most of the leaves, and looking one up by name is the walker's
+  # most expensive step, so the worker caches them in its process dictionary.
+  defp external_atom(name) do
+    case Process.get(name) do
+      nil ->
+        atom = :erlang.binary_to_atom(name, :utf8)
+        Process.put(name, atom)
+        atom
+
+      atom ->
+        atom
+    end
+  end
+
+  defp external_big(sign, digits) do
+    integer = :binary.decode_unsigned(digits, :little)
+    if sign == 0, do: integer, else: -integer
+  end
+
+  # 1 (tag) + node atom + id/serial/creation fields.
+  defp external_leaf_size(<<88, rest::binary>>), do: 1 + external_atom_size(rest) + 12
+  defp external_leaf_size(<<89, rest::binary>>), do: 1 + external_atom_size(rest) + 8
+  defp external_leaf_size(<<120, rest::binary>>), do: 1 + external_atom_size(rest) + 12
+
+  defp external_leaf_size(<<90, ids::16, rest::binary>>),
+    do: 3 + external_atom_size(rest) + 4 + 4 * ids
+
+  defp external_leaf_size(<<112, size::32, _::binary>>), do: 1 + size
+
+  # Module and function atoms, then the arity as a small integer.
+  defp external_leaf_size(<<113, rest::binary>>) do
+    {module, rest} = :erlang.split_binary(rest, external_atom_size(rest))
+    1 + byte_size(module) + external_atom_size(rest) + 2
+  end
+
+  defp external_atom_size(<<tag, size::16, _::binary>>) when tag in [100, 118], do: 3 + size
+  defp external_atom_size(<<tag, size, _::binary>>) when tag in [115, 119], do: 2 + size
+  defp external_atom_size(_external), do: throw(:unsupported)
+
+  defp intern_map(pairs, state) do
+    {keys, values} = pairs |> :lists.sort() |> :lists.unzip()
+    {keys, state} = intern({:map_keys, keys}, state)
+    intern({:map, keys, values}, state)
+  end
+
   defp intern(node, state), do: intern(node, node, state)
 
   defp intern(node, key, {ids, count, nodes} = state) do
-    case ids do
-      %{^key => id} -> {id, state}
-      %{} -> {count, {Map.put(ids, key, count), count + 1, [node | nodes]}}
+    if :ets.insert_new(ids, {key, count}) do
+      {count, {ids, count + 1, [node | nodes]}}
+    else
+      {:ets.lookup_element(ids, key, 2), state}
     end
   end
 
