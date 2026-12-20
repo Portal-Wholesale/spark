@@ -102,6 +102,8 @@ defmodule Spark.Dsl.Fragment do
       end
 
       @persisted @spark_dsl_config[:persist]
+      Spark.Dsl.Extension.__put_open_state__(__MODULE__, @spark_dsl_config, @persisted)
+      @after_compile {Spark.Dsl.Extension, :__drop_open_state__}
 
       def persisted do
         @persisted

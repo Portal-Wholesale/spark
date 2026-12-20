@@ -572,7 +572,11 @@ defmodule Spark.Dsl do
 
         Spark.Dsl.Extension.set_state(@persist, fragments)
 
-        for {block, bindings} <- Enum.reverse(@spark_dsl_config[:eval] || []) do
+        # Read once: each `@spark_dsl_config` read copies the whole state out of ETS.
+        spark_dsl_config = Spark.Dsl.Extension.__open_dsl_config__(__MODULE__)
+        @after_compile {Spark.Dsl.Extension, :__drop_open_state__}
+
+        for {block, bindings} <- Enum.reverse(spark_dsl_config[:eval] || []) do
           Code.eval_quoted(block, bindings, __ENV__)
         end
 
@@ -580,7 +584,7 @@ defmodule Spark.Dsl do
         def __spark_placeholder__, do: nil
 
         @doc false
-        for {path, %{entities: entities}} <- @spark_dsl_config do
+        for {path, %{entities: entities}} <- spark_dsl_config do
           def entities(unquote(path)),
             do: Spark.Dsl.opaque(unquote(Macro.escape(entities || [])))
         end
@@ -588,7 +592,7 @@ defmodule Spark.Dsl do
         def entities(_), do: []
 
         @doc false
-        for {path, %{opts: opts}} <- @spark_dsl_config, is_list(path) do
+        for {path, %{opts: opts}} <- spark_dsl_config, is_list(path) do
           for {key, value} <- opts do
             def fetch_opt(unquote(path), unquote(key)) do
               {:ok, unquote(Macro.escape(value))}
@@ -602,7 +606,7 @@ defmodule Spark.Dsl do
 
         @doc false
         @spec section_anno(list(atom)) :: :erl_anno.anno() | nil
-        for {path, %{section_anno: section_anno}} <- @spark_dsl_config,
+        for {path, %{section_anno: section_anno}} <- spark_dsl_config,
             is_list(path),
             not is_nil(section_anno) do
           def section_anno(unquote(path)) do
@@ -614,7 +618,7 @@ defmodule Spark.Dsl do
 
         @doc false
         @spec opt_anno(list(atom), atom) :: :erl_anno.anno() | nil
-        for {path, %{opts_anno: opts_anno}} <- @spark_dsl_config,
+        for {path, %{opts_anno: opts_anno}} <- spark_dsl_config,
             is_list(path),
             is_list(opts_anno) do
           for {key, anno} <- opts_anno do
@@ -628,7 +632,7 @@ defmodule Spark.Dsl do
 
         @doc false
         @spec opts_anno(list(atom)) :: Keyword.t()
-        for {path, %{opts_anno: opts_anno}} <- @spark_dsl_config,
+        for {path, %{opts_anno: opts_anno}} <- spark_dsl_config,
             is_list(path),
             is_list(opts_anno) do
           def opts_anno(unquote(path)) do
@@ -638,7 +642,7 @@ defmodule Spark.Dsl do
 
         def opts_anno(_), do: []
 
-        for {path, %{opts: opts}} <- @spark_dsl_config, is_list(path) do
+        for {path, %{opts: opts}} <- spark_dsl_config, is_list(path) do
           def section_opts(unquote(path)) do
             unquote(Macro.escape(opts))
           end
@@ -649,11 +653,15 @@ defmodule Spark.Dsl do
           []
         end
 
-        @spark_dsl_config @spark_dsl_config
-                          |> Map.delete(:eval)
-                          |> Map.update!(:persist, &Map.drop(&1, [:env]))
+        spark_dsl_config =
+          spark_dsl_config
+          |> Map.delete(:eval)
+          |> Map.update!(:persist, &Map.drop(&1, [:env]))
 
-        @persisted @spark_dsl_config[:persist]
+        persisted = spark_dsl_config[:persist]
+        @spark_dsl_config spark_dsl_config
+        @persisted persisted
+        Spark.Dsl.Extension.__put_open_state__(__MODULE__, spark_dsl_config, persisted)
 
         @doc false
         def persisted(key, value), do: persisted() |> Map.get(key, value)
@@ -668,7 +676,7 @@ defmodule Spark.Dsl do
            end}
 
         section_keys =
-          for {path, _} <- @spark_dsl_config, is_list(path) do
+          for {path, _} <- spark_dsl_config, is_list(path) do
             {Macro.escape(path),
              quote do
                %{
@@ -688,12 +696,12 @@ defmodule Spark.Dsl do
           unquote(@spark_dsl_config_quoted)
         end
 
-        if Spark.Dsl.__persist_as_attribute__?(@persisted) do
+        if Spark.Dsl.__persist_as_attribute__?(persisted) do
           # Large persisted state is stored in the module's attributes chunk
           # instead of being compiled into `persisted/0` as a literal. See
           # "Large persisted state" in the `Spark.Dsl` docs.
           Module.register_attribute(__MODULE__, :spark_persisted, persist: true)
-          @spark_persisted Spark.Dsl.__encode_persisted__(@persisted)
+          @spark_persisted Spark.Dsl.__encode_persisted__(persisted)
           @spark_persisted_token Spark.Dsl.__persisted_token__(@spark_persisted)
 
           @doc false
@@ -715,7 +723,7 @@ defmodule Spark.Dsl do
             @moduledoc """
             #{@moduledoc}
 
-            #{Spark.Dsl.Extension.explain(parent, @_spark_dsl_opts, @extensions, @spark_dsl_config)}
+            #{Spark.Dsl.Extension.explain(parent, @_spark_dsl_opts, @extensions, spark_dsl_config)}
             """
 
           true ->
@@ -723,7 +731,7 @@ defmodule Spark.Dsl do
                          parent,
                          @_spark_dsl_opts,
                          @extensions,
-                         @spark_dsl_config
+                         spark_dsl_config
                        )
         end
       end

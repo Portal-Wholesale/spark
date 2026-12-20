@@ -153,19 +153,19 @@ defmodule Spark.Dsl.Extension do
   # dictionary, so we fall through to the existing path.
   defp dsl_state_finalized?(module) do
     not :erlang.module_loaded(module) and Module.open?(module) and
-      Module.get_attribute(module, :persisted) != nil
+      open_attribute(module, :persisted) != nil
   end
 
   defp persisted!(resource, key, default) do
     if dsl_state_finalized?(resource) do
-      Map.get(Module.get_attribute(resource, :persisted) || %{}, key)
+      Map.get(open_attribute(resource, :persisted) || %{}, key)
     else
       resource.persisted(key, default)
     end
   rescue
     _ in [UndefinedFunctionError, ArgumentError] ->
       try do
-        Map.get(Module.get_attribute(resource, :persisted) || %{}, key)
+        Map.get(open_attribute(resource, :persisted) || %{}, key)
       rescue
         ArgumentError ->
           # The failure may be transient: another compiler process may still be
@@ -189,14 +189,14 @@ defmodule Spark.Dsl.Extension do
 
   defp fetch_persisted!(resource, key) do
     if dsl_state_finalized?(resource) do
-      Map.fetch(Module.get_attribute(resource, :persisted) || %{}, key)
+      Map.fetch(open_attribute(resource, :persisted) || %{}, key)
     else
       resource.fetch_persisted(key)
     end
   rescue
     _ in [UndefinedFunctionError, ArgumentError] ->
       try do
-        Map.fetch(Module.get_attribute(resource, :persisted) || %{}, key)
+        Map.fetch(open_attribute(resource, :persisted) || %{}, key)
       rescue
         ArgumentError ->
           # See the comment in persisted!/3: another compiler process may own
@@ -213,6 +213,45 @@ defmodule Spark.Dsl.Extension do
                     __STACKTRACE__
           end
       end
+  end
+
+  # A compiling DSL module's state lives in module attributes, and every
+  # `Module.get_attribute/2` copies the whole term out of the module's ETS table,
+  # flattened, since ETS keeps no sharing. Two copies per `get_persisted/3` or
+  # `get_entities/2` on an open module add up: Ash's `__before_compile__` reads
+  # its own module dozens of times. The compiling process also keeps the state in
+  # its dictionary, so its own reads copy nothing. Other processes still read the
+  # attributes.
+  @doc false
+  def __put_open_state__(module, spark_dsl_config, persisted) do
+    Process.put({__MODULE__, :open_state, module}, {spark_dsl_config, persisted})
+    :ok
+  end
+
+  @doc false
+  def __open_dsl_config__(module), do: open_attribute(module, :spark_dsl_config)
+
+  @doc false
+  def __drop_open_state__(env, _bytecode) do
+    Process.delete({__MODULE__, :open_state, env.module})
+    :ok
+  end
+
+  defp open_attribute(module, key) do
+    case Process.get({__MODULE__, :open_state, module}) do
+      {spark_dsl_config, persisted} ->
+        if Module.open?(module) do
+          case key do
+            :spark_dsl_config -> spark_dsl_config
+            :persisted -> persisted
+          end
+        else
+          Module.get_attribute(module, key)
+        end
+
+      nil ->
+        Module.get_attribute(module, key)
+    end
   end
 
   @doc false
@@ -749,6 +788,7 @@ defmodule Spark.Dsl.Extension do
         end
 
       @spark_dsl_config spark_dsl_config
+      Spark.Dsl.Extension.__put_open_state__(__MODULE__, spark_dsl_config, nil)
     end
   end
 
@@ -1942,7 +1982,7 @@ defmodule Spark.Dsl.Extension do
         process_extractor.(value)
 
       _ ->
-        dsl = Module.get_attribute(resource, :spark_dsl_config) || %{}
+        dsl = open_attribute(resource, :spark_dsl_config) || %{}
         transformer_fn.(dsl)
     end
   end
