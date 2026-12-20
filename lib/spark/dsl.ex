@@ -659,9 +659,7 @@ defmodule Spark.Dsl do
           |> Map.update!(:persist, &Map.drop(&1, [:env]))
 
         persisted = spark_dsl_config[:persist]
-        @spark_dsl_config spark_dsl_config
-        @persisted persisted
-        Spark.Dsl.Extension.__put_open_state__(__MODULE__, spark_dsl_config, persisted)
+        Spark.Dsl.Extension.__store_open_state__(__MODULE__, spark_dsl_config, persisted)
 
         @doc false
         def persisted(key, value), do: persisted() |> Map.get(key, value)
@@ -711,7 +709,7 @@ defmodule Spark.Dsl do
         else
           @doc false
           def persisted do
-            Spark.Dsl.opaque(@persisted)
+            Spark.Dsl.opaque(unquote(Macro.escape(persisted)))
           end
         end
 

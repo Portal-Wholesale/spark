@@ -228,12 +228,44 @@ defmodule Spark.Dsl.Extension do
     :ok
   end
 
+  # A large state (see "Large persisted state" in `Spark.Dsl`) is not written to
+  # the attributes at all: each write flattens it into ETS, at hundreds of MiB
+  # for an app-wide manifest. The attributes hold a marker instead, and a reader
+  # in another process waits for the module and calls its functions.
+  @open_state_marker :"$spark_open_state"
+
+  @doc false
+  def __store_open_state__(module, spark_dsl_config, persisted, large_allowed? \\ true) do
+    __put_open_state__(module, spark_dsl_config, persisted)
+
+    large? =
+      case Process.get({__MODULE__, :open_state_large, module}) do
+        nil ->
+          large? = large_allowed? and Spark.Dsl.__persist_as_attribute__?(spark_dsl_config)
+          Process.put({__MODULE__, :open_state_large, module}, large?)
+          large?
+
+        large? ->
+          large?
+      end
+
+    {stored_config, stored_persisted} =
+      if large?,
+        do: {{@open_state_marker, self()}, persisted && {@open_state_marker, self()}},
+        else: {spark_dsl_config, persisted}
+
+    Module.put_attribute(module, :spark_dsl_config, stored_config)
+    if persisted, do: Module.put_attribute(module, :persisted, stored_persisted)
+    :ok
+  end
+
   @doc false
   def __open_dsl_config__(module), do: open_attribute(module, :spark_dsl_config)
 
   @doc false
   def __drop_open_state__(env, _bytecode) do
     Process.delete({__MODULE__, :open_state, env.module})
+    Process.delete({__MODULE__, :open_state_large, env.module})
     :ok
   end
 
@@ -250,9 +282,24 @@ defmodule Spark.Dsl.Extension do
         end
 
       nil ->
-        Module.get_attribute(module, key)
+        module |> Module.get_attribute(key) |> resolve_open_state_marker(module, key)
     end
   end
+
+  defp resolve_open_state_marker({@open_state_marker, pid}, module, key) when is_pid(pid) do
+    case Code.ensure_compiled(module) do
+      {:module, module} when key == :spark_dsl_config ->
+        module.spark_dsl_config()
+
+      {:module, module} when key == :persisted ->
+        module.persisted()
+
+      {:error, reason} ->
+        raise ArgumentError, "`#{inspect(module)}` is unavailable: #{inspect(reason)}"
+    end
+  end
+
+  defp resolve_open_state_marker(value, _module, _key), do: value
 
   @doc false
   def get_attribute(mod, attr) do
@@ -787,8 +834,7 @@ defmodule Spark.Dsl.Extension do
             end
         end
 
-      @spark_dsl_config spark_dsl_config
-      Spark.Dsl.Extension.__put_open_state__(__MODULE__, spark_dsl_config, nil)
+      Spark.Dsl.Extension.__store_open_state__(__MODULE__, spark_dsl_config, nil, transform?)
     end
   end
 
